@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createTelegramUpdateStateStore, reconcileChannel } from '../services/telegram-update-state.js';
-import { createTelegramListener, readUpdateState } from '../services/telegram-listener.js';
+import { createTelegramListener, readUpdateState, MAX_HISTORY_SYNC_MS } from '../services/telegram-listener.js';
 import { shouldLog } from '../services/log-level.js';
 import * as gramjs from '../services/telegram-adapter.js';
 import * as teleproto from '../services/telegram/teleproto-adapter.ts';
@@ -277,4 +277,83 @@ test('global TooLong commits the returned pts even when it advanced since the Ge
   await store.write(userId, '', c, state(100));
   assert.equal((await listener(db).resyncUpdateState(c, { userId })).action, 'too-long');
   assert.equal((await store.read(userId, '', c)).pts, 200);
+});
+
+for (const scope of ['global', 'channel']) {
+  test(`${scope} durable replay keeps the 15-minute safety net, rejecting hour/day-old posts without replaying them again`, async () => {
+    assert.equal(MAX_HISTORY_SYNC_MS, 15 * 60 * 1000);
+    const nowMs = Date.UTC(2026, 10, 26, 12, 0, 0);
+    const ages = [MAX_HISTORY_SYNC_MS + 1000, 60 * 60 * 1000, 10 * 24 * 60 * 60 * 1000, 26 * 24 * 60 * 60 * 1000];
+    const oldMessages = ages.map((age, index) => ({ ...message(index + 1), date: (nowMs - age) / 1000 }));
+    const freshMessage = { ...message(99), date: (nowMs - 5000) / 1000 };
+    const db = database();
+    const store = createTelegramUpdateStateStore(db);
+    const requested = [];
+    const makeClient = () => client(async (request) => {
+      if (request.className === 'updates.GetState') return state(120, 6);
+      requested.push(request.pts);
+      if (scope === 'global') {
+        assert.equal(request.className, 'updates.GetDifference');
+        assert.equal(request.pts, 100, 'only the first run has an outstanding global page');
+        return { className: 'updates.Difference', state: state(120, 6), newMessages: [...oldMessages, freshMessage], otherUpdates: [] };
+      }
+      assert.equal(request.className, 'updates.GetChannelDifference');
+      if (request.pts === 120) return { className: 'updates.ChannelDifferenceEmpty', pts: 120, final: true };
+      assert.equal(request.pts, 100);
+      return { className: 'updates.ChannelDifference', pts: 120, final: true, newMessages: [...oldMessages, freshMessage], otherUpdates: [] };
+    });
+    const c = makeClient();
+    const cursorKey = scope === 'global' ? '' : channel.channelId;
+    await store.write(userId, cursorKey, c, scope === 'global' ? state(100) : { pts: 100 });
+    const saved = [];
+    const logs = [];
+    const makeListener = (target) => createTelegramListener({
+      clients: new Map([[userId, { client: target }]]), pool: db,
+      stateStore: createTelegramUpdateStateStore(db), now: () => nowMs,
+      catchUpCooldownMs: 0, catchUpSleep: async () => {},
+      log: (level, text, meta) => logs.push({ level, text, meta }),
+      saveSignal: async (_userId, _text, meta) => saved.push(meta),
+    });
+    const run = (target, l) => scope === 'global' ? l.resyncUpdateState(target, { userId }) : l.runCatchUp(userId);
+    const result = await run(c, makeListener(c));
+    assert.equal(scope === 'global' ? result.action : result.reason, scope === 'global' ? 'difference-applied' : 'DONE');
+    assert.deepEqual(saved.map((row) => row.telegramMessageId), [99], 'only the fresh control reaches saveSignal, which owns execution queueing and socket emission');
+    assert.equal(saved[0].replayed, true);
+    const ignored = logs.filter((entry) => entry.text === 'Historical message ignored');
+    assert.equal(ignored.length, ages.length);
+    for (const entry of ignored) {
+      assert.equal(entry.level, 'debug');
+      assert.equal(entry.meta.replayed, true);
+      assert.ok(entry.meta.delayMs > MAX_HISTORY_SYNC_MS);
+    }
+    assert.equal((await store.read(userId, cursorKey, c)).pts, 120, 'intentional age rejections do not leave the same backlog pending');
+    // Restart into entirely new client/store/listener objects with the same authorization.
+    const rebooted = makeClient();
+    await run(rebooted, makeListener(rebooted));
+    assert.deepEqual(requested, scope === 'global' ? [100] : [100, 120]);
+    assert.equal(saved.length, 1, 'no old message or duplicate fresh signal is saved after restart');
+    assert.equal(logs.filter((entry) => entry.text === 'Historical message ignored').length, ages.length, 'the old backlog is not fetched again');
+  });
+}
+
+test('15-minute cutoff boundary is unchanged for pushed and replayed posts: reject 15m01s, accept exactly 15m', async () => {
+  assert.equal(MAX_HISTORY_SYNC_MS, 900_000);
+  const nowMs = Date.UTC(2026, 10, 26, 12, 0, 0);
+  const db = database();
+  const saved = [];
+  const l = createTelegramListener({
+    clients: new Map(), pool: db, stateStore: createTelegramUpdateStateStore(db), now: () => nowMs,
+    saveSignal: async (_userId, _text, meta) => saved.push(meta),
+  });
+  for (const replayed of [false, true]) {
+    const old = { ...message(1), date: (nowMs - MAX_HISTORY_SYNC_MS - 1000) / 1000 };
+    assert.deepEqual(await l.ingestMessage(userId, old, { message: old }, { replayed }), { stored: false, reason: 'HISTORICAL' });
+  }
+  assert.equal(db.calls.length, 0, 'stale messages are rejected before any database access');
+  assert.equal(saved.length, 0, 'stale messages never reach the storage/execution/socket entry point');
+  for (const replayed of [false, true]) {
+    const boundary = { ...message(replayed ? 3 : 2), date: (nowMs - MAX_HISTORY_SYNC_MS) / 1000 };
+    assert.equal((await l.ingestMessage(userId, boundary, { message: boundary }, { replayed })).stored, true);
+  }
+  assert.equal(saved.length, 2, 'the existing inclusive boundary is preserved; other execution safety checks remain separate');
 });

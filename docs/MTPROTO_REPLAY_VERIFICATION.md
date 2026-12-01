@@ -19,6 +19,12 @@ Separately, `runCatchUpPass()` explicitly called `getMessages(entity, { limit: .
 - MTProto transport acknowledgements (`msgs_ack`) remain the library's responsibility. Our durable checkpoint is the application's processed position used in subsequent difference requests. There is no Bot API `offset` or Redis consumer group/`XACK` in this system.
 - The app logger previously emitted every level and ignored `LOG_LEVEL`. It now filters at **info by default**, supports explicit `debug/info/warn/error`, and fails to info for invalid settings. `render.yaml` and `.env.example` set `LOG_LEVEL=info`. “Historical message ignored” remains debug-only. Existing warning/error visibility and secret redaction are preserved.
 
+### Critical defense-in-depth: 15-minute cutoff is retained
+
+`MAX_HISTORY_SYNC_MS` remains **`15 * 60 * 1000`**. The guard in `ingestMessage` is unchanged and runs before channel lookups or `saveSignal`, the path that can queue execution and emit sockets. Cursor persistence does not bypass it: both global and per-channel difference results go through the same guard. The existing policy checks `editDate` when present, otherwise the post's `date`; this behavior was not changed.
+
+Regression coverage includes the existing real GramJS push-dispatch test and new durable global/channel replay tests containing messages aged **15m01s, 1 hour, 10 days and 26 days**, plus a fresh control. Only the fresh control reaches `saveSignal`. Intentionally rejected historical posts still allow the processed page's cursor to be committed, so a subsequent restart does not re-fetch that backlog. Another test pins the unchanged inclusive boundary: exactly **15m** passes the capture age guard; **15m01s** fails, for pushed and replayed posts. Passing capture age checks does not bypass the separate execution safety checks.
+
 ### First deployment / recovery policy
 
 There are **no old durable checkpoints to migrate**. The first successful sight of a login/channel establishes its **current** Telegram state and does not walk historical messages to invent a baseline. Consequently, pre-baseline downtime messages are not backfilled on that first adoption. Subsequent restarts/sweeps resume from the saved state. Expired `TooLong` gaps cannot promise arbitrary historical recovery; current bounded difference contents still pass the existing age policy. This deliberately avoids replaying/trading weeks-old posts.
@@ -37,7 +43,7 @@ Re-running `node server/scripts/measure-bandwidth.mjs` yields PR #89's same synt
 
 ## Validation
 
-- `npm test --prefix server`: both TypeScript checks and **1,030 passing tests**.
+- `npm test --prefix server`: both TypeScript checks and **1,033 passing tests**.
 - `npm test --prefix client`: **325 passing tests**.
 - `npm run build --prefix client`: passes; existing large-chunk and absent local Supabase build-variable warnings remain.
 - `git diff --check`: clean.
