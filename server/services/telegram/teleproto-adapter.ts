@@ -346,3 +346,10 @@ export function patchLoggerGate(logger: LoggerWithGate, gate: (level: unknown) =
 export function setClientErrorHandler(client: TelegramClient, handler: (error: unknown) => unknown): void {
     (client as unknown as { onError: (error: unknown) => unknown }).onError = handler;
 }
+
+export function createChannelStateRequest(channel: Api.TypeEntityLike) {
+  return new Api.channels.GetFullChannel({ channel });
+}
+export function createChannelDifferenceRequest(channel: Api.TypeEntityLike, pts: number, limit: number) {
+  return new Api.updates.GetChannelDifference({ channel, pts, limit, filter: new Api.ChannelMessagesFilterEmpty() });
+}

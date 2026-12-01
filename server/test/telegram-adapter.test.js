@@ -102,6 +102,9 @@ const NEEDLES = {
   'Api.auth.AuthorizationSignUpRequired': /result instanceof Api\.auth\.AuthorizationSignUpRequired/,
   'Api.updates.GetState': /api\?\.updates\?\.GetState|api\.updates\.GetState/,
   'Api.updates.GetDifference': /api\?\.updates\?\.GetDifference|api\.updates\.GetDifference/,
+  'Api.updates.GetChannelDifference': /Api\.updates\.GetChannelDifference/,
+  'Api.channels.GetFullChannel': /Api\.channels\.GetFullChannel/,
+  'Api.ChannelMessagesFilterEmpty': /Api\.ChannelMessagesFilterEmpty/,
   'options.connectionRetries': /connectionRetries: (?:CAPTURE_CONNECTION_RETRIES|LOGIN_CONNECTION_RETRIES)/,
   'options.autoReconnect': /autoReconnect: true/,
   'options.useWSS': /useWSS: true/,
@@ -145,9 +148,10 @@ const ALLOWED_MEMBERS = new Set([
   'client.getEntity', 'client.getMessages', 'client.addEventHandler', 'client.removeEventHandler',
   'client.listEventHandlers', 'client._log', 'client.onError', 'client.constructor',
   'logger.canSend', 'dialog.isChannel', 'dialog.isGroup', 'dialog.id', 'dialog.title', 'dialog.entity',
-  'session.save', 'api.updates', 'Api.auth', 'module.Api',
+  'session.save', 'api.updates', 'Api.auth', 'Api.updates', 'Api.channels', 'Api.ChannelMessagesFilterEmpty', 'module.Api',
 ]);
 const ALLOWED_CONSTRUCTORS = new Set([
+  'Api.updates.GetChannelDifference', 'Api.channels.GetFullChannel', 'Api.ChannelMessagesFilterEmpty',
   'TelegramClient', 'StringSession', 'NewMessage', 'EditedMessage', 'api.updates.GetState', 'api.updates.GetDifference', 'Api.auth.SignIn',
 ]);
 
@@ -158,8 +162,9 @@ test('the touchpoint list is the whole seam, in both directions', () => {
    * deep import that filter has to come through (the barrel does not export it - see the version pin below, which
    * is what makes that a checked fact rather than a memory). Argued for in the PR that added them, as promised.
    * And one more since: `client.destroy()`, argued for in the PR that added it, because `disconnect()` is provably
-   * not a teardown - it never sets the flag the library's own update loop tests. */
-  assert.equal(listed.length, 39, 'the count the refactor was scoped on; a new touchpoint must be argued for, not slipped in');
+   * not a teardown - it never sets the flag the library's own update loop tests. Three cursor-recovery
+   * constructors are added here: GetFullChannel, GetChannelDifference and ChannelMessagesFilterEmpty. */
+  assert.equal(listed.length, 42, 'the count the refactor was scoped on; a new touchpoint must be argued for, not slipped in');
   assert.equal(new Set(listed).size, listed.length, 'nothing is listed twice, which would make the count a fiction');
   assert.deepEqual(Object.isFrozen(listed), true, 'the seam cannot be extended by pushing onto the list at runtime');
 
