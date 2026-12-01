@@ -61,6 +61,9 @@ export const TELEGRAM_TOUCHPOINTS = Object.freeze([
   'Api.auth.AuthorizationSignUpRequired',
   'Api.updates.GetState',
   'Api.updates.GetDifference',
+  'Api.updates.GetChannelDifference',
+  'Api.channels.GetFullChannel',
+  'Api.ChannelMessagesFilterEmpty',
   'options.connectionRetries',
   'options.autoReconnect',
   'options.useWSS',
@@ -446,4 +449,12 @@ export function patchLoggerGate(logger, gate) {
  */
 export function setClientErrorHandler(client, handler) {
   client.onError = handler;
+}
+
+/** Channel cursors use channel pts, never the global account pts or a message ID. */
+export function createChannelStateRequest(channel) {
+  return new Api.channels.GetFullChannel({ channel });
+}
+export function createChannelDifferenceRequest(channel, pts, limit) {
+  return new Api.updates.GetChannelDifference({ channel, pts, limit, filter: new Api.ChannelMessagesFilterEmpty() });
 }

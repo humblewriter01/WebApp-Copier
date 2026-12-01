@@ -386,6 +386,16 @@ const SCHEMA_SQL = `
     );
     CREATE INDEX IF NOT EXISTS account_activity_notices_user_idx ON account_activity_notices(user_id, created_at DESC);
     ALTER TABLE account_activity_notices ENABLE ROW LEVEL SECURITY;
+    CREATE TABLE IF NOT EXISTS telegram_update_states (
+      user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      session_key TEXT NOT NULL,
+      channel_id TEXT NOT NULL DEFAULT '',
+      state JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY(user_id,session_key,channel_id)
+    );
+    ALTER TABLE telegram_update_states ENABLE ROW LEVEL SECURITY;
+
     CREATE TABLE IF NOT EXISTS telegram_login_attempts (
       user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
       encrypted_state TEXT NOT NULL,

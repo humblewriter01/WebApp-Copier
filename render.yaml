@@ -15,6 +15,8 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: LOG_LEVEL
+        value: info
       # `engines.node` is only a promise: npm warns and installs anyway (no `engine-strict` in this repo), so a
       # Render image on an older Node would have satisfied the manifest and still served the vulnerability. The
       # version Render installs is written here, and `server/test/typescript-enforcement.test.js` fails if this

@@ -26,6 +26,8 @@ import { SIGNAL_MESSAGE_PREVIEW_SQL, toSignalPreview, readSignalMessage } from '
 import { HEARTBEAT_INTERVAL_MS, createTelegramListener, isValidWorkspaceId } from './services/telegram-listener.js';
 import { createTelegramKeepAliveGuard, createUnhandledRejectionGuard, isProviderKeepAliveTimeout } from './services/telegram-keepalive.js';
 import { createPassGuard, createSingleFlight } from './services/single-flight.js';
+import { createTelegramUpdateStateStore } from './services/telegram-update-state.js';
+import { shouldLog } from './services/log-level.js';
 import { createTelegramReconnectPolicy } from './services/telegram-reconnect.js';
 import { createTelegramPauseControl, isValidPauseReason, PAUSE_REASON_ADMIN, PAUSE_REASONS, selectCaptureCandidates } from './services/telegram-pause.js';
 import { createMetaApiTradingAdapter } from './services/metaapi-trading.js';
@@ -147,6 +149,7 @@ const billingService = createBillingService({
  * @param {LogExtra} [extra]
  */
 const log = (level, message, extra = {}) => {
+  if (!shouldLog(level)) return;
   const safe = /** @type {Record<string, any>} */ ({ ...extra });
   delete safe.phoneNumber; delete safe.token; delete safe.apiToken; delete safe.metaApiToken; delete safe.session; delete safe.password;
   console[level]?.(JSON.stringify({ at: new Date().toISOString(), level, message, ...safe }));
@@ -701,6 +704,7 @@ const telegramKeepAlive = createTelegramKeepAliveGuard({ log: (level, message, m
 const telegramCapture = createTelegramListener({
   clients: telegramClients,
   pool,
+  stateStore: createTelegramUpdateStateStore(pool),
   log: (level, message, meta) => log(level, message, meta),
   saveSignal: (userId, message, channel) => saveSignal(userId, message, channel),
   /* Deliberately a question about policy rather than a flag on the entry: the entry is gone by the time a pause is

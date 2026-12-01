@@ -119,3 +119,32 @@ test('frontend is a separate Render static service, not backend-served assets', 
   assert.match(blueprint, /name: telegram-copier-web\s+runtime: static/);
   assert.doesNotMatch(source, /express\.static\(/);
 });
+
+test('long-message list is gzipped and bounded, while an explicit lazy read still returns the original', async (t) => {
+  const original = 'BUY EURUSD\nEntry 1.0850\nSL 1.0800\nTP 1.0950\n' + 'Detailed analysis '.repeat(200);
+  let detailReads = 0;
+  const send = await startApi(t, { async query(sql, params) {
+    if (sql.includes('LEFT(message, 200) AS message')) {
+      assert.ok(sql.includes(SIGNAL_MESSAGE_PREVIEW_SQL), 'database performs the bound, not the browser');
+      // Model the explicit SQL projection in this database-free HTTP harness.
+      return { rows: Array.from({ length: 20 }, (_, i) => ({ id: i === 0 ? uuid : String(i), message: Array.from(original).slice(0, 200).join(''), messageTruncated: true })) };
+    }
+    detailReads++;
+    assert.deepEqual(params, ['owner', uuid]);
+    return { rows: [{ id: uuid, message: original, editedAt: null }] };
+  } });
+  const result = await send('/api/signals', { Authorization: 'owner', 'Accept-Encoding': 'gzip' });
+  assert.equal(result.headers['content-encoding'], 'gzip');
+  const payload = JSON.parse(gunzipSync(result.body));
+  assert.equal(payload.signals.length, 20);
+  for (const signal of payload.signals) {
+    assert.equal(Array.from(signal.message).length, 200);
+    assert.equal(signal.message, original.slice(0, 200));
+    assert.equal(signal.messageTruncated, true);
+  }
+  assert.equal(detailReads, 0, 'list request must not fetch original text via another query');
+  const detail = await send(`/api/signals/${uuid}/message`, { Authorization: 'owner' });
+  assert.equal(detail.status, 200);
+  assert.equal(JSON.parse(detail.body).signal.message, original);
+  assert.equal(detailReads, 1);
+});

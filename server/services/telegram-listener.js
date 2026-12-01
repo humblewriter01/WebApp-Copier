@@ -1,3 +1,4 @@
+import { reconcileChannel } from './telegram-update-state.js';
 /**
  * The Telegram capture loop, as one testable unit.
  *
@@ -30,8 +31,8 @@
  *    was disconnected. On a free Render service, which stops between visitors, that means a message
  *    published during sleep is never seen at all - the connection is healthy, the handler is
  *    attached, and the app is permanently one message behind. `runCatchUp` closes that gap by
- *    pulling recent history for each monitored channel after a session is restored, and feeding
- *    those messages through the same path a pushed update takes.
+ *    requesting channel differences from durable channel pts after a session is restored.
+ *    History reads remain only for callers explicitly running without a durable state store.
  * 5. THE UPDATE STATE. A pushed update carries the account's `pts`, and a client that never reconciles it is a
  *    client Telegram stops writing to: the connection is up, `connected` is true, every handler is attached, and
  *    nothing is ever pushed again - which is exactly what "the bot only catches messages from the sweep" looks
@@ -114,10 +115,8 @@ export const PTS_STALL_BEATS = 2;
 /**
  * Where the account's update state is kept: on the client that earned it.
  *
- * On the *client* and not in a map, because the state belongs to a session. A rebuilt client must start with no
- * cached `pts` at all - its first beat adopts the server's number and concludes nothing - while a map keyed by
- * user id would carry a dead session's `pts` into a live one, which is a fabricated gap, and a gap is what
- * escalates. GramJS stores no `pts` anywhere in this version, so this property is the only copy in the process.
+ * Cached on the client for heartbeat comparisons and restored from a login-scoped database checkpoint
+ * before reconciliation. StringSession alone does not store these counters.
  */
 export const UPDATE_STATE_KEY = '_sdbUpdateState';
 /**
@@ -222,6 +221,7 @@ export const CATCH_UP_MAX_SLEEP_MS = 30_000;
 
 /** A Telegram counter as a plain number: BigInt in some builds, a `Date` for `date`, `null` when absent. */
 function updateCounter(value) {
+  if (value == null) return null;
   if (value instanceof Date) return Math.floor(value.getTime() / 1000);
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
@@ -239,6 +239,7 @@ export function normalizeUpdateState(answer) {
     qts: updateCounter(answer?.qts),
     date: updateCounter(answer?.date),
     count: updateCounter(answer?.count) ?? 0,
+    ...(answer?.seq != null ? { seq: updateCounter(answer.seq) } : {}),
   };
 }
 
@@ -279,7 +280,8 @@ export function readUpdateState(client) {
   const cached = client?.[UPDATE_STATE_KEY];
   const pts = updateCounter(cached?.pts);
   if (pts === null) return null;
-  const state = { pts, qts: updateCounter(cached?.qts), date: updateCounter(cached?.date), at: cached?.at ?? null };
+  /** @type {Record<string, any>} */
+  const state = { pts, qts: updateCounter(cached?.qts), date: updateCounter(cached?.date), at: cached?.at ?? null, ...(cached?.seq != null ? { seq: updateCounter(cached.seq) } : {}) };
   const until = Number(cached?.nextDifferenceAt);
   if (Number.isFinite(until) && until > 0) state.nextDifferenceAt = until;
   return state;
@@ -331,6 +333,7 @@ export function isValidWorkspaceId(value) {
  *   file performs through anything other than `pool`, and the reason capture does not know what a signal row is
  * @property {ServiceLogger} [log] - `log(level, sentence, facts)`; absent means silent, not `console`
  * @property {() => number} [now] - milliseconds, injected so a test can move the clock instead of waiting on it
+ * @property {{read: Function, write: Function}} [stateStore] - durable, login-scoped global and channel cursors
  * @property {number} [catchUpLimit] - how many recent messages a replay is allowed to read
  * @property {number} [catchUpChannelLimit] - how many monitored channels one page of the listing reads
  * @property {number} [catchUpCooldownMs] - how long before the same session is replayed again
@@ -373,7 +376,7 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
      must not be counted, replayed, or stored. `ingestMessage` and `runCatchUp` are the two places a paused
      workspace can still do work after its client is gone - an update already unwinding, and a backlog read that
      started a moment earlier - and both are answered here rather than by leaving the caller to notice. */
-  isPaused = () => false } = {}) {
+  stateStore = null, isPaused = () => false } = {}) {
   if (!clients || !pool || !saveSignal) throw new Error('createTelegramListener requires clients, pool and saveSignal');
   const startedAt = new Date();
   const catchUpRuns = new Map();
@@ -484,10 +487,9 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
    * reason to keep writing to. GramJS never sends it, so the silence is permanent, the socket stays open, and the
    * only messages that ever arrive are the ones the gap sweep pulls out of history by hand.
    *
-   * What it deliberately does *not* do is replay the messages the difference returned into the event handler. A
-   * synthesized push would look, in `signals`, exactly like the thing the operator is trying to prove happened
-   * (`replayed: false`), and the app already has a deduped, budgeted path for recovering missed content: the
-   * catch-up. So a difference that found messages flags the session for one, and the log says how many it found.
+   * With durable state enabled, messages and edits in each page are ingested as `replayed: true` before the
+   * page's checkpoint is committed. A save/checkpoint failure keeps the previous cursor; retry is at-least-once
+   * and the signal uniqueness constraint makes duplicate delivery safe. Channel state is reconciled separately.
    *
    * The action is the whole contract, and every one of them is safe to ignore:
    * `'unavailable'` (no library export, no socket), `'state-adopted'` (first sight: nothing to compare with),
@@ -495,7 +497,33 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
    * `'difference-empty'` (the server insists we are current, which with a busy channel is the deaf-stream
    * confession), `'too-long'` (the gap is beyond repair - only a new session fixes it), `'failed'`.
    */
-  async function resyncUpdateState(client, { userId = null, reason = 'resync', state = null, seenAdvanced = false, force = false, deadlineMs = probeDeadlineMs, maxSteps = differenceMaxSteps, budgetMs = differenceBudgetMs } = {}) {
+  const stateRestores = new WeakMap();
+  const stateSyncs = new WeakMap();
+  async function resyncUpdateState(client, options = {}) {
+    if (!client || !stateStore || !options.userId) return performStateSync(client, options);
+    if (stateSyncs.has(client)) return stateSyncs.get(client);
+    const run = (async () => {
+      if (!stateRestores.has(client)) {
+        const restored = await stateStore.read(options.userId, '', client);
+        if (restored) {
+          if (!['pts', 'qts', 'seq', 'date'].every((field) => Number.isSafeInteger(restored[field]) && restored[field] >= 0)) {
+            throw new Error('Saved Telegram global state is invalid; refusing to reset its cursor');
+          }
+          client[UPDATE_STATE_KEY] = { ...restored, at: 0 };
+        }
+        stateRestores.set(client, true);
+      }
+      return performStateSync(client, options);
+    })();
+    stateSyncs.set(client, run);
+    try { return await run; }
+    catch (error) {
+      log('warn', 'Telegram durable update state unavailable', { userId: options.userId, error: error.message });
+      return { action: 'failed', error: error.message };
+    } finally { stateSyncs.delete(client); }
+  }
+
+  async function performStateSync(client, { userId = null, reason = 'resync', state = null, seenAdvanced = false, force = false, deadlineMs = probeDeadlineMs, maxSteps = differenceMaxSteps, budgetMs = differenceBudgetMs } = {}) {
     const outcome = { action: 'unavailable', serverPts: null, statePts: null, gap: 0, messages: 0, otherUpdates: 0, steps: 0, partial: false, backoffMs: 0, error: null, ms: null };
     if (!client || !telegramAdapter.isConnected(client) || !telegramAdapter.canInvoke(client)) return outcome;
     const startedAt = now();
@@ -529,8 +557,16 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
       if (telegramAdapter.canGetSelf(client)) {
         try { await telegramAdapter.getSelf(client); } catch (error) { outcome.error = `identity: ${`${error?.message || error}`.slice(0, 80)}`; }
       }
+      const commitState = async (next, extra = {}) => {
+        if (stateStore && userId) next = await stateStore.write(userId, '', client, { ...next, ...extra }) || next;
+        client[UPDATE_STATE_KEY] = { ...next, at: now(), ...extra };
+        return next;
+      };
       const provided = state && (state.updateState || state.pts !== undefined) ? (state.updateState || state) : null;
       const server = normalizeUpdateState(provided || await invoke(await telegramAdapter.createStateRequest()));
+      if (stateStore && !['pts', 'qts', 'seq', 'date'].every((field) => Number.isSafeInteger(server[field]) && server[field] >= 0)) {
+        throw new Error('Telegram GetState did not include valid global counters');
+      }
       outcome.serverPts = server.pts;
       const cached = readUpdateState(client);
       outcome.statePts = cached?.pts ?? null;
@@ -539,7 +575,7 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
          nothing - asking for a difference from `pts = 0` asks Telegram to replay the account's whole history,
          which is the one request guaranteed to come back `updates.differenceTooLong`. */
       if (!cached || !Number.isFinite(cached.pts) || !Number.isFinite(server.pts)) {
-        try { client[UPDATE_STATE_KEY] = { ...server, at: now() }; } catch { /* a frozen test double */ }
+        await commitState(server);
         outcome.action = 'state-adopted';
         outcome.gap = 0;
         log('info', 'Telegram update state adopted', { userId, pts: server.pts, reason });
@@ -565,8 +601,8 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
          account reports no pending updates while the channel demonstrably has new ones, and the only way to
          distinguish "you are current" from "I have stopped telling you" is to ask for the difference anyway and
          read which shape comes back. */
-      if (!force && (outcome.gap <= 0 || seenAdvanced)) {
-        try { client[UPDATE_STATE_KEY] = { ...server, at: now() }; } catch { /* as above */ }
+      if (!force && ((outcome.gap <= 0 && (!stateStore || (server.qts <= cached.qts && (server.seq ?? 0) <= (cached.seq ?? 0)))) || (seenAdvanced && !stateStore))) {
+        await commitState(server);
         outcome.action = 'in-sync';
         return outcome;
       }
@@ -578,10 +614,9 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
          that runs out of budget still leaves the session further along than it was - and never back at the pts
          that produced the gap, which would ask the same question again on the next beat forever. */
       const keep = (value, fallback) => (Number.isFinite(value) ? value : fallback);
-      const writeState = (state_, extra = {}) => {
-        try { client[UPDATE_STATE_KEY] = { ...state_, at: now(), ...extra }; } catch { /* a frozen test double */ }
-      };
-      let adopted = { pts: cached.pts, qts: keep(cached.qts, 0), date: keep(cached.date, Math.floor(startedAt / 1000)), count: keep(cached.count, 0) };
+      const writeState = commitState;
+      /** @type {Record<string, any>} */
+      let adopted = { pts: cached.pts, qts: keep(cached.qts, 0), date: keep(cached.date, Math.floor(startedAt / 1000)), count: keep(cached.count, 0), ...(cached.seq != null ? { seq: cached.seq } : {}) };
       let lastClass = '';
       let action = 'difference-empty';
       let throttled = false;
@@ -600,7 +635,7 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
           const text = `${error?.errorMessage || ''} ${error?.message || error}`.slice(0, 160);
           if (kind === 'throttled') {
             const backoff = floodBackoffMs(error, floodWaitMs);
-            writeState(adopted, { nextDifferenceAt: now() + backoff });
+            await writeState(adopted, { nextDifferenceAt: now() + backoff });
             throttled = true;
             action = 'throttled';
             outcome.backoffMs = backoff;
@@ -614,22 +649,40 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
           break;
         }
         lastClass = String(difference?.className || difference?.constructor?.name || '');
-        const reported = normalizeUpdateState(difference?.state || difference);
+        const reported = normalizeUpdateState(difference?.state || difference?.intermediateState || difference);
         outcome.messages += Array.isArray(difference?.newMessages) ? difference.newMessages.length : 0;
         outcome.otherUpdates += Array.isArray(difference?.otherUpdates) ? difference.otherUpdates.length : 0;
-        /* `updates.difference` and `differenceSlice` carry a `state`; `differenceEmpty` puts the numbers on the
-           object itself; a refusal says nothing at all, which is why the fallback is the GetState answer rather
-           than the value we arrived with - a cached pts that survives a repair is a gap reopened on the next
-           beat, and an open gap is what triggers a rebuild. */
+        /* Final Difference carries state; DifferenceSlice carries intermediateState. Empty only provides
+           seq/date (retain pts/qts); TooLong only provides pts (retain the other GetState counters). */
+        if (stateStore) {
+          if (!/difference(empty|slice|toolong)?$/i.test(lastClass)) throw new Error('Unknown global difference response');
+          if (!/empty|toolong/i.test(lastClass) && !['pts', 'qts', 'seq', 'date'].every((field) => Number.isSafeInteger(reported[field]) && reported[field] >= 0)) {
+            throw new Error('Global difference did not include valid state');
+          }
+          // A cursor is the acknowledgement: never advance past a failed signal write.
+          for (const message of difference?.newMessages || []) {
+            const result = await ingestMessage(userId, message, { message }, { replayed: true });
+            if (['SAVE_FAILED', 'PAUSED', 'NO_CLIENT'].includes(result.reason)) throw new Error(`Global capture not committed: ${result.reason}`);
+          }
+          for (const update of difference?.otherUpdates || []) {
+            if (!update.message) continue;
+            const result = await ingestMessage(userId, update.message, { message: update.message }, { replayed: true, edited: /Edit/.test(update.className || '') });
+            if (['SAVE_FAILED', 'PAUSED', 'NO_CLIENT'].includes(result.reason)) throw new Error(`Global edit not committed: ${result.reason}`);
+          }
+        }
         if (Number.isFinite(reported.pts)) {
           adopted = {
             pts: reported.pts,
             qts: keep(reported.qts, keep(server.qts, adopted.qts)),
             date: keep(reported.date, keep(server.date, adopted.date)),
             count: keep(reported.count, keep(server.count, adopted.count)),
+            ...(reported.seq != null || adopted.seq != null ? { seq: keep(reported.seq, adopted.seq) } : {}),
           };
         }
-        if (/toolong/i.test(lastClass)) { action = 'too-long'; adopted = { ...server }; break; }
+        if (/empty/i.test(lastClass)) adopted = { ...adopted, date: keep(reported.date, adopted.date), ...(reported.seq != null ? { seq: reported.seq } : {}) };
+        // Persist every page, including intermediateState, before requesting the next slice.
+        if (!/toolong/i.test(lastClass)) adopted = await writeState(adopted);
+        if (/toolong/i.test(lastClass)) { action = 'too-long'; adopted = { ...server, pts: Math.max(server.pts, keep(reported.pts, server.pts)) }; break; }
         if (/empty/i.test(lastClass)) { action = outcome.messages || outcome.otherUpdates ? 'difference-applied' : 'difference-empty'; break; }
         if (!/slic/i.test(lastClass)) { action = outcome.messages || outcome.otherUpdates ? 'difference-applied' : 'in-sync'; break; }
         /* Still slicing: keep going while the account genuinely owes us updates, and stop the moment it does not,
@@ -644,11 +697,13 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
       }
       /* The stamp is cleared by any difference that was actually answered - including one refused as too long - and
          kept only by the beat that set it, or the backoff would last exactly as long as it takes to write it. */
-      if (!throttled) writeState(adopted, { nextDifferenceAt: 0 });
+      // Successful pages were already committed above. Only a TooLong baseline (or a zero-step pass)
+      // still needs a write here; do not resend the last checkpoint to Postgres twice on every heartbeat.
+      if (!throttled && (action === 'too-long' || outcome.steps === 0)) await writeState(adopted, { nextDifferenceAt: 0 });
 
-      /* One rule for every answer that cost us a request: the channels are read back. Whether the difference
+      /* One rule for every answer that cost us a request: the channels are reconciled separately. Whether the difference
          returned messages, refused to compute, was throttled, or swore nothing was missing while the sweep keeps
-         finding things, the recovery is the same history read - deduped against `signals`, budgeted, and labelled
+         finding things, recovery is a channel difference (history only without stateStore) - deduped, budgeted, and labelled
          `replayed: true`. This is also the safety net for a permanently deaf session: the push stream may never
          recover, and the workspace still gets its messages on the next sweep. */
       if (outcome.steps > 0) {
@@ -1365,7 +1420,8 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
   }
 
   /**
-   * Pull the recent history of each monitored channel after a session was rebuilt.
+   * Reconcile each monitored channel after a rebuild or sweep using its durable pts.
+   * Explicitly non-durable callers retain the legacy bounded-history compatibility path.
    *
    * The channel is looked up by username when the workspace has one, because that is the handle
    * Telegram will always resolve; a numeric id is tried next, and a channel the account cannot see
@@ -1446,6 +1502,9 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
       }
     }
     if (!channels.length) return { ran: true, reason: 'NO_CHANNELS', stored: 0 };
+    // Budgeted sweeps resume at the next channel rather than permanently starving the tail of the list.
+    const channelOffset = stateStore ? (Number(current.catchUpChannelOffset) || 0) % channels.length : 0;
+    if (channelOffset) channels.push(...channels.splice(0, channelOffset));
     for (const [channelIndex, channel] of channels.entries()) {
       if (outOfWorkBudget()) {
         // Out of work budget: the remaining channels keep their claim on the next run.
@@ -1462,6 +1521,27 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
       /* The rest between channels, and never before the first one: the pass has already earned its place in the
          queue, and a pause that follows nothing spends budget on a channel this run will not reach. */
       if (channelIndex > 0) await rest(CATCH_UP_CHANNEL_GAP_MS);
+      if (stateStore) {
+        current.catchUpChannelOffset = (channelOffset + channelIndex + 1) % channels.length;
+        try {
+          const result = await reconcileChannel({
+            client: current.client, userId, channel, store: stateStore, limit: catchUpLimit, now,
+            shouldStop: () => outOfWorkBudget() || isPaused(userId) || entryFor(userId)?.client !== current.client,
+            ingest: async (message, edited) => {
+              await yieldToEventLoop();
+              const result = await ingestMessage(userId, message, { message }, { replayed: true, edited });
+              if (!outOfSleepBudget(CATCH_UP_MESSAGE_GAP_MS)) await rest(CATCH_UP_MESSAGE_GAP_MS);
+              return result;
+            },
+          });
+          stored += result.stored;
+          if (result.partial) current.needsCatchUp = true;
+        } catch (error) {
+          current.needsCatchUp = true;
+          log('warn', 'Telegram channel difference deferred', { userId, channel: channel.channelId, error: error.message });
+        }
+        continue;
+      }
       const handles = [];
       if (channel.username) handles.push(channel.username);
       const numeric = String(channel.channelId || '').replace(/^-100/, '');
