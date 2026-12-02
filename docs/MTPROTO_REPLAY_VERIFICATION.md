@@ -1,3 +1,5 @@
+> Follow-up: [bounded channel freshness recovery](TELEGRAM_CHANNEL_RECOVERY.md) supersedes this original design's no-history-on-sweep behavior. Durable differences remain primary; a small independent audit now detects silent capture gaps.
+
 # MTProto replay storm: fix and verification
 
 ## Root cause found in the code
