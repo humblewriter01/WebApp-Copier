@@ -81,8 +81,8 @@ export const CATCH_UP_CHANNEL_PAGES = 20;
  * This used to be five minutes, and five minutes is what a trader waited for a signal their channel had posted
  * already: `connected === true` is not proof that updates are arriving (see `probeUpdateStream`), so a session
  * that went deaf mid-life was only ever rescued by a catch-up, and the cooldown decided *when*. A launch-blocking
- * delay was hiding in a throttle constant. One minute is still polite to Telegram - one `getHistory` per channel
- * per user per minute at worst, inside `CATCH_UP_BUDGET_MS` - and it bounds the damage of every recovery path.
+ * delay was hiding in a throttle constant. One minute is still polite to Telegram - a bounded freshness audit (at most two 15-message pages) per
+ * channel per user per minute, inside `CATCH_UP_BUDGET_MS`; incomplete pages resume on later passes.
  */
 export const CATCH_UP_COOLDOWN_MS = 60_000;
 /**
@@ -1525,16 +1525,27 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
         current.catchUpChannelOffset = (channelOffset + channelIndex + 1) % channels.length;
         try {
           const result = await reconcileChannel({
-            client: current.client, userId, channel, store: stateStore, limit: catchUpLimit, now,
+            client: current.client, userId, channel, store: stateStore, limit: catchUpLimit, now, maxAgeMs: MAX_HISTORY_SYNC_MS,
             shouldStop: () => outOfWorkBudget() || isPaused(userId) || entryFor(userId)?.client !== current.client,
             ingest: async (message, edited) => {
               await yieldToEventLoop();
               const result = await ingestMessage(userId, message, { message }, { replayed: true, edited });
+              if (result.stored && !edited) {
+                const sentAtMs = Number(message?.date) * 1000;
+                if (listeningSince && Number.isFinite(sentAtMs) && sentAtMs > listeningSince) fresh++;
+              }
               if (!outOfSleepBudget(CATCH_UP_MESSAGE_GAP_MS)) await rest(CATCH_UP_MESSAGE_GAP_MS);
               return result;
             },
           });
           stored += result.stored;
+          if (result.audit?.recovered) {
+            log('warn', 'Telegram channel audit recovered missed messages', { userId, channel: channel.channelId,
+              recovered: result.audit.recovered, inspected: result.audit.inspected, historical: result.audit.historical });
+          } else {
+            log('debug', 'Telegram channel capture checked', { userId, channel: channel.channelId,
+              stored: result.stored, partial: result.partial, audit: result.audit || null });
+          }
           if (result.partial) current.needsCatchUp = true;
         } catch (error) {
           current.needsCatchUp = true;

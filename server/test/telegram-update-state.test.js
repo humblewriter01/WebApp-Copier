@@ -34,7 +34,7 @@ function database() {
   } };
 }
 function client(invoke, login = 'same-authorization-key') {
-  return { connected: true, session: { save: () => login }, invoke, getEntity: async () => ({ className: 'Channel', id: 2440709664n }) };
+  return { connected: true, session: { save: () => login }, invoke, getMessages: async () => [], getEntity: async () => ({ className: 'Channel', id: 2440709664n }) };
 }
 function listener(db, clients = new Map(), saveSignal = async () => {}) {
   return createTelegramListener({ clients, pool: db, saveSignal, stateStore: createTelegramUpdateStateStore(db), catchUpCooldownMs: 0, catchUpSleep: async () => {} });
@@ -111,7 +111,7 @@ test('differenceEmpty persists seq/date while retaining pts/qts and concurrent r
   assert.equal(saved.date, 1760000300);
 });
 
-test('production sweep uses durable channel pts on successive sweeps and restart, never getMessages history', async () => {
+test('production sweep uses durable channel pts on successive sweeps and restart with bounded freshness checks', async () => {
   const db = database();
   const store = createTelegramUpdateStateStore(db);
   const requested = [];
@@ -123,7 +123,7 @@ test('production sweep uses durable channel pts on successive sweeps and restart
       if (request.pts === 50) { currentPts = 51; return { className: 'updates.ChannelDifference', final: true, pts: currentPts, newMessages: [message(1)], otherUpdates: [] }; }
       return { className: 'updates.ChannelDifferenceEmpty', final: true, pts: currentPts };
     });
-    c.getMessages = () => assert.fail('sweep must not read weeks-old history');
+    c.getMessages = async (_entity, options) => { assert.equal(options.limit, 15); return []; };
     return c;
   };
   const c = makeClient();
@@ -153,7 +153,7 @@ test('first channel sight seeds current pts once; slices commit before proceedin
     assert.equal((await store.read(userId, channel.channelId, c)).pts, 510);
     return { className: 'updates.ChannelDifference', final: true, pts: 520, newMessages: [message(2)] };
   });
-  const run = (ingest) => reconcileChannel({ client: c, userId, channel, store, ingest });
+  const run = (ingest) => reconcileChannel({ client: c, userId, channel, store, ingest, auditRecent: false });
   assert.equal((await run(async () => assert.fail('seed must not read history'))).seeded, true);
   mode = 'difference';
   await assert.rejects(run(async (m) => m.id === 2 ? { reason: 'SAVE_FAILED' } : { stored: true }), /not committed/);
@@ -247,6 +247,7 @@ test('budgeted channel sweeps rotate so every monitored channel gets its durable
     clock += 20;
     return { fullChat: { pts: 100 } };
   });
+  c.getEntity = async (handle) => ({ className: 'Channel', id: BigInt(String(handle).replace('channel', '')) });
   const l = createTelegramListener({ clients: new Map([[userId, { client: c }]]), pool: db,
     saveSignal: async () => {}, stateStore: createTelegramUpdateStateStore(db), now: () => clock,
     catchUpBudgetMs: 10, catchUpCooldownMs: 0, catchUpSleep: async () => {},
@@ -356,4 +357,188 @@ test('15-minute cutoff boundary is unchanged for pushed and replayed posts: reje
     assert.equal((await l.ingestMessage(userId, boundary, { message: boundary }, { replayed })).stored, true);
   }
   assert.equal(saved.length, 2, 'the existing inclusive boundary is preserved; other execution safety checks remain separate');
+});
+
+const auditClock = Date.UTC(2026, 10, 26, 12);
+function auditMessage(id, age = 5000) {
+  return { ...message(id), date: (auditClock - age) / 1000 };
+}
+function auditSetup({ seed = false, history = [auditMessage(30130)], timeout = 300 } = {}) {
+  const db = database();
+  const store = createTelegramUpdateStateStore(db);
+  const requests = [], reads = [], captured = [];
+  let clock = auditClock;
+  const c = client(async (request) => {
+    requests.push(request);
+    if (request.className === 'channels.GetFullChannel') return { fullChat: { pts: 55274 } };
+    return { className: 'updates.ChannelDifferenceEmpty', pts: request.pts, final: true, timeout };
+  });
+  c.getMessages = async (_entity, options) => {
+    reads.push(options);
+    return history.filter((m) => m.id > options.minId && (!options.offsetId || m.id < options.offsetId)).slice(0, options.limit);
+  };
+  const options = { client: c, userId, channel, store, now: () => clock,
+    ingest: async (m) => { captured.push(m.id); return { stored: true }; } };
+  return { db, store, c, requests, reads, captured, options,
+    init: async () => { if (!seed) await store.write(userId, channel.channelId, c, { pts: 55274 }); },
+    advance: (ms) => { clock += ms; } };
+}
+
+test('empty differences cannot hide fresh posts; ordinary 300-second timeout does not suppress independent audit', async () => {
+  const h = auditSetup();
+  await h.init();
+  const first = await reconcileChannel(h.options);
+  assert.equal(first.audit.recovered, 1);
+  assert.deepEqual(h.captured, [30130]);
+  assert.equal((await h.store.read(userId, channel.channelId, h.c)).pts, 55274, 'history IDs are never Telegram pts');
+  h.advance(30_000);
+  await reconcileChannel(h.options);
+  assert.equal(h.reads.length, 1, 'audit interval prevents repeat downloads on every sweep');
+  h.advance(30_000);
+  const result = await reconcileChannel(h.options);
+  assert.equal(result.differenceDeferred, true);
+  assert.equal(h.requests.length, 1, 'normal server difference timeout is still honoured');
+  assert.equal(h.reads.length, 2);
+  assert.equal(h.reads[1].minId, 30130);
+  assert.deepEqual(h.captured, [30130]);
+  const restored = { ...h.options, store: createTelegramUpdateStateStore(h.db), client: { ...h.c } };
+  await reconcileChannel(restored);
+  assert.equal(h.reads.length, 2, 'audit watermark and throttle survive process restart');
+});
+
+test('first-sight seed recovers only fresh posts and keeps the inclusive 15-minute boundary', async () => {
+  const history = [auditMessage(9), auditMessage(8, MAX_HISTORY_SYNC_MS),
+    auditMessage(7, MAX_HISTORY_SYNC_MS + 1000), auditMessage(6, 3_600_000), auditMessage(5, 26 * 86400_000)];
+  const h = auditSetup({ seed: true, history });
+  await h.init();
+  const result = await reconcileChannel(h.options);
+  assert.equal(result.seeded, true);
+  assert.deepEqual(h.captured, [9, 8]);
+  assert.equal(result.audit.historical, 3);
+  const saved = await h.store.read(userId, channel.channelId, h.c);
+  assert.equal(saved.pts, 55274);
+  assert.equal(saved.recentAudit.messageId, 9);
+});
+
+test('freshness audit uses actual listener dedup and rejects old posts before saveSignal', async () => {
+  const h = auditSetup({ history: [auditMessage(9), auditMessage(8, MAX_HISTORY_SYNC_MS + 1000)] });
+  await h.init();
+  const saved = [], logs = [];
+  const query = h.db.query.bind(h.db);
+  h.db.query = async (sql, params) => sql.includes('FROM signals')
+    ? { rows: saved.filter((row) => String(row.telegramMessageId) === String(params[2])).map(() => ({ message: message(9).message })) }
+    : query(sql, params);
+  const makeListener = () => createTelegramListener({ clients: new Map([[userId, { client: h.c }]]), pool: h.db,
+    stateStore: h.store, now: h.options.now, catchUpCooldownMs: 0, catchUpSleep: async () => {},
+    saveSignal: async (_user, _text, meta) => saved.push(meta), log: (...args) => logs.push(args) });
+  await makeListener().runCatchUp(userId);
+  assert.deepEqual(saved.map((m) => m.telegramMessageId), [9]);
+  assert.ok(logs.some(([, text]) => text === 'Telegram channel audit recovered missed messages'));
+  assert.ok(logs.every(([, text]) => text !== 'Historical Telegram message ignored'), 'old audit bodies do not create a replay log storm');
+  // Simulate an uncommitted audit watermark after a crash: existing capture must not save twice.
+  await h.store.write(userId, channel.channelId, h.c, { pts: 55274 });
+  await makeListener().runCatchUp(userId);
+  assert.equal(saved.length, 1);
+});
+
+test('failed audit capture or checkpoint never advances the history watermark; retry remains possible', async () => {
+  const h = auditSetup();
+  await h.init();
+  await assert.rejects(reconcileChannel({ ...h.options, ingest: async () => ({ reason: 'SAVE_FAILED' }) }), /not committed/);
+  assert.equal((await h.store.read(userId, channel.channelId, h.c)).recentAudit, undefined);
+  await assert.rejects(reconcileChannel({ ...h.options, ingest: async () => { h.db.failWrites = true; return { stored: true }; } }), /database write unavailable/);
+  h.db.failWrites = false;
+  assert.equal((await h.store.read(userId, channel.channelId, h.c)).recentAudit, undefined);
+  assert.equal((await reconcileChannel(h.options)).audit.recovered, 1);
+});
+
+test('bounded audits resume high-volume pages after restart rather than repeatedly fetching the latest page', async () => {
+  const h = auditSetup({ history: Array.from({ length: 34 }, (_, i) => auditMessage(100 - i)) });
+  await h.init();
+  const first = await reconcileChannel(h.options);
+  assert.equal(first.partial, true);
+  assert.equal(h.reads.length, 2);
+  assert.equal(h.captured.length, 30);
+  let saved = await h.store.read(userId, channel.channelId, h.c);
+  assert.equal(saved.recentAudit.offsetId, 71);
+  assert.equal(saved.recentAudit.messageId, 0);
+  const next = await reconcileChannel({ ...h.options, store: createTelegramUpdateStateStore(h.db), client: { ...h.c } });
+  assert.equal(next.partial, false);
+  assert.equal(h.reads[2].offsetId, 71);
+  assert.equal(new Set(h.captured).size, 34);
+  saved = await h.store.read(userId, channel.channelId, h.c);
+  assert.equal(saved.recentAudit.messageId, 100);
+  assert.equal(saved.recentAudit.offsetId, undefined);
+});
+
+test('audit budget interruption saves the successfully processed prefix, and pause does not acknowledge the next body', async () => {
+  const h = auditSetup({ history: Array.from({ length: 15 }, (_, i) => auditMessage(100 - i)) });
+  await h.init();
+  const first = await reconcileChannel({ ...h.options, shouldStop: () => h.captured.length >= 3 });
+  assert.equal(first.partial, true);
+  assert.equal((await h.store.read(userId, channel.channelId, h.c)).recentAudit.offsetId, 98);
+  await assert.rejects(reconcileChannel({ ...h.options, ingest: async () => ({ reason: 'PAUSED' }) }), /not committed/);
+  assert.equal((await h.store.read(userId, channel.channelId, h.c)).recentAudit.offsetId, 98);
+  await reconcileChannel(h.options);
+  assert.equal(h.captured.length, 15);
+  assert.equal(new Set(h.captured).size, 15);
+});
+
+for (const seed of [false, true]) {
+  test(`audit flood wait survives restart, suppressing all RPCs including history (seed=${seed})`, async () => {
+    const h = auditSetup({ seed });
+    await h.init();
+    h.c.getMessages = async () => { throw Object.assign(new Error('FLOOD_WAIT_120'), { seconds: 120 }); };
+    await assert.rejects(reconcileChannel(h.options), /FLOOD_WAIT/);
+    const saved = await h.store.read(userId, channel.channelId, h.c);
+    assert.equal(saved.recentAudit, undefined);
+    const blocked = { ...h.c, getEntity: async () => assert.fail('flood deadline must stop resolution'),
+      invoke: async () => assert.fail('no flood-time difference'), getMessages: async () => assert.fail('no flood-time audit') };
+    assert.equal((await reconcileChannel({ ...h.options, client: blocked, store: createTelegramUpdateStateStore(h.db) })).throttled, true);
+    h.advance(120_001);
+    h.c.getMessages = async () => [];
+    await reconcileChannel(h.options);
+    const recovered = await h.store.read(userId, channel.channelId, h.c);
+    assert.equal(recovered.pts, 55274);
+    assert.equal(recovered.seedPending, undefined);
+    assert.ok(h.requests.every((r) => r.className !== 'updates.GetChannelDifference' || r.pts > 0));
+  });
+}
+
+test('a reassigned username falls back to the monitored numeric channel, never acknowledges the wrong channel', async () => {
+  const h = auditSetup();
+  await h.init();
+  const handles = [];
+  h.c.getEntity = async (handle) => {
+    handles.push(handle);
+    return { className: 'Channel', id: typeof handle === 'string' ? 999n : 2440709664n };
+  };
+  await reconcileChannel(h.options);
+  assert.deepEqual(handles, ['signals', 2440709664n]);
+  assert.deepEqual(h.captured, [30130]);
+});
+
+test('wrong-peer or non-progressing history pages cannot advance an audit watermark', async () => {
+  const h = auditSetup();
+  await h.init();
+  h.c.getMessages = async () => [{ ...auditMessage(30130), peerId: { channelId: 999n }, chatId: -100999n }];
+  await assert.rejects(reconcileChannel(h.options), /different peer/);
+  assert.equal((await h.store.read(userId, channel.channelId, h.c)).recentAudit, undefined);
+  h.c.getMessages = async () => [auditMessage(0)];
+  await assert.rejects(reconcileChannel(h.options), /non-advancing/);
+  assert.equal((await h.store.read(userId, channel.channelId, h.c)).recentAudit, undefined);
+});
+
+test('durable replay counts missed-while-attached posts so the existing stream-rebuild detector can act', async () => {
+  const h = auditSetup();
+  await h.init();
+  const logs = [];
+  const l = createTelegramListener({
+    clients: new Map([[userId, { client: h.c, attachedAt: new Date(auditClock - 10_000).toISOString() }]]), pool: h.db,
+    stateStore: h.store, now: h.options.now, catchUpCooldownMs: 0, catchUpSleep: async () => {},
+    saveSignal: async () => {}, log: (...args) => logs.push(args),
+  });
+  const result = await l.runCatchUp(userId);
+  assert.equal(result.fresh, 1);
+  assert.ok(logs.some(([, text]) => text === 'Telegram replay found messages posted while the handler was attached'));
 });
