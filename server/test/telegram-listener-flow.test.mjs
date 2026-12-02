@@ -374,7 +374,7 @@ test('an edited channel post reaches capture once, as an edit, with the correcte
     source: 'telegram', channelId: STORED_CHANNEL_ID, title: CHANNEL_TITLE, telegramMessageId: 77, replayed: false,
     // `sentAt` is still 12:59:00: the post was written then, and an edit does not make a stale signal fresh. The
     // delay is the other number, and it is what tells the watchdog when the correction itself landed.
-    sentAt: '2026-10-23T12:59:00.000Z', delayMs: 20_000, edited: true, editedAt: Math.floor(editedAtMs / 1000),
+    sentAt: '2026-10-23T12:59:00.000Z', delayMs: 20_000, edited: true, isEdited: true, editedAt: Math.floor(editedAtMs / 1000),
   });
   assert.equal(harness.entry().stats.edits, 1, 'the arrival is counted, whatever the row ends up doing with it');
   assert.equal(harness.entry().stats.seen, 1, 'and it counts as traffic on the stream, because an edit is proof the socket is delivering');

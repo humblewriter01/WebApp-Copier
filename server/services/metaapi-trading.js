@@ -240,6 +240,13 @@ async function cancelOrder(/** @type {CancelOrderInput} */ { token, accountId, o
    * takes a volume, not a percentage, so the caller decides how much of the trade leaves the account -
    * which is why the engine aligns it onto the symbol's lot step before ever getting here.
    */
+  async function closePosition({ token, accountId, positionId, clientId }) {
+    const id = String(positionId ?? '').trim();
+    if (!id) throw new Error('A broker position id is required to close a position.');
+    const { connection } = await getConnection(token, accountId);
+    return connection.closePosition(id, { comment: CLIENT_ID_COMMENT, clientId: assertClientId(clientId) });
+  }
+
   async function closePositionPartially({ token, accountId, positionId, volume, clientId }) {
     const id = String(positionId ?? '').trim();
     if (!id) throw new Error('A broker position id is required to close part of a position.');
@@ -302,5 +309,5 @@ async function findOrderByClientId(/** @type {FindOrderByClientIdInput} */ { tok
     clients.clear();
   }
 
-  return { getAccountState, createMarketOrder, createPendingOrder, cancelOrder, modifyPosition, closePositionPartially, findOrderByClientId, close };
+  return { getAccountState, createMarketOrder, createPendingOrder, cancelOrder, modifyPosition, closePosition, closePositionPartially, findOrderByClientId, close };
 }

@@ -5,6 +5,7 @@ export const SIGNAL_PUBLIC_FIELDS = Object.freeze([
   'directionInferred', 'executionReady', 'parseError', 'executionNote', 'takeProfitLevels',
   'parsedBy', 'parseConfidence', 'llmUsed', 'stopLossPips', 'takeProfitPips', 'needsReview',
   'orderType', 'orderTypeStated', 'isScalping', 'entryRange', 'status', 'createdAt', 'editedAt',
+  'replyToMessageId', 'isEdited',
 ]);
 
 /** SQL truncates before database transfer; the flag distinguishes exactly 200 characters from a cut. */

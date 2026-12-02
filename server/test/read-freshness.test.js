@@ -97,11 +97,9 @@ test('a push can only reach the workspace that owns the row', () => {
   assert.match(index, /io\.to\(`user:\$\{userId\}`\)\.emit\('signal:received', toSignalPreview\(signal\)\);[\s\S]{0,60}return signal;\s*\}/, 'and the only emit targets that room, using the row owner\'s id');
   const scoped = index.match(/io\.to\(`user:\$\{userId\}`\)\.emit\('signal:received'/g) || [];
   const emits = index.match(/emit\('signal:received'/g) || [];
-  /* Two writers announce a row: the capture path, and the path that refreshes only a message's text after an
-     edited post. The count used to be the assertion, and the count was really standing in for the rule - so the
-     rule is asserted instead, and it is the stronger form: every announce site is room-scoped, and a third one
-     that forgot the room would make these two numbers disagree. */
-  assert.equal(emits.length, 2, 'the capture and the edit refresh are the only two places a row is announced');
+  /* Capture, text-only edits and post-commit management callbacks announce rows. Every announce site
+     must remain room-scoped; another path that forgot the room makes these two counts disagree. */
+  assert.equal(emits.length, 3, 'capture, edit refresh and post-commit management callbacks announce rows');
   assert.equal(scoped.length, emits.length, 'and every one of them targets the room of the row owner, never a broadcast');
 });
 
