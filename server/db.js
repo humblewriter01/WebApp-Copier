@@ -185,6 +185,37 @@ const SCHEMA_SQL = `
      the same idiom as every other comment in this literal, because a backtick ends the string and the service
      dies at boot on a SyntaxError. */
     ALTER TABLE signals ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ;
+    ALTER TABLE signals ADD COLUMN IF NOT EXISTS reply_to_message_id BIGINT;
+    ALTER TABLE signals ADD COLUMN IF NOT EXISTS is_edited BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE signals ADD COLUMN IF NOT EXISTS telegram_version_at TIMESTAMPTZ;
+    CREATE TABLE IF NOT EXISTS trade_management_commands (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      signal_id UUID REFERENCES signals(id) ON DELETE SET NULL,
+      channel_id TEXT NOT NULL,
+      reply_message_id BIGINT NOT NULL,
+      root_message_id BIGINT NOT NULL,
+      revision_key TEXT NOT NULL,
+      version_at TIMESTAMPTZ NOT NULL,
+      intent TEXT,
+      percent NUMERIC,
+      correction JSONB NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'settling',
+      ready_at TIMESTAMPTZ NOT NULL,
+      submitted_at TIMESTAMPTZ,
+      finished_at TIMESTAMPTZ,
+      trade_id UUID REFERENCES trades(id) ON DELETE SET NULL,
+      requested_volume NUMERIC,
+      target_broker_id TEXT,
+      superseded_by UUID,
+      note TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE(user_id,channel_id,reply_message_id,revision_key)
+    );
+    CREATE INDEX IF NOT EXISTS trade_management_submitting_idx ON trade_management_commands(submitted_at) WHERE status='submitting';
+    CREATE INDEX IF NOT EXISTS trade_management_due_idx ON trade_management_commands(ready_at) WHERE status='settling';
+    CREATE INDEX IF NOT EXISTS trade_management_reply_idx ON trade_management_commands(user_id,channel_id,reply_message_id,version_at DESC);
+    ALTER TABLE trade_management_commands ENABLE ROW LEVEL SECURITY;
     /* A workspace that has never been switched on must not be able to spend money, so the column that decides it
        defaults to FALSE. Two statements, for two different groups: ADD COLUMN with a default gives a new table (or a
        first deploy) its off-by-default and is a no-op once the column exists; ALTER COLUMN SET DEFAULT changes only

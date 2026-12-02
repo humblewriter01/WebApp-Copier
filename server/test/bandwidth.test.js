@@ -26,7 +26,7 @@ test('public signal events whitelist UI fields, bound Unicode text and never mut
   }
   assert.equal(toSignalPreview({ message: 'preview', messageTruncated: true }).messageTruncated, true);
   const broadcasts = source.match(/emit\('signal:received', [^;]+/g);
-  assert.equal(broadcasts.length, 2, 'new captures and text-only edits are both covered');
+  assert.equal(broadcasts.length, 3, 'captures, text-only edits and post-commit management updates are covered');
   for (const broadcast of broadcasts) assert.match(broadcast, /toSignalPreview\((row|signal)\)/);
   assert.match(source, /res.status\(201\).json\(\{ signal: toSignalPreview\(signal\) \}\)/);
 });

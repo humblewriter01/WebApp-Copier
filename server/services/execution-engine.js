@@ -399,9 +399,10 @@ export function classifyBreakEvenFailure(error) {
  * @property {number} [maxOrderAttempts]
  * @property {number} [retryBaseMs]
  * @property {number} [retryMaxMs]
+ * @property {Function} [processManagementCommands]
  * @property {LoggerMethods} [logger]
  */
-export function createExecutionEngine(/** @type {ExecutionEngineDeps} */ { pool, trading, resolveToken, runtimeEnabled = false, isTradingPaused = async () => false, now = () => Date.now(), breakEvenIntervalMs = 5_000, takeProfitSweepIntervalMs = 5_000, breakEvenMaxAttempts = BREAK_EVEN_MAX_ATTEMPTS, quoteMaxAgeMs = MAX_QUOTE_AGE_MS, expirySweepIntervalMs = 60_000, maxOrderAttempts = MAX_ORDER_ATTEMPTS, retryBaseMs = RETRY_BASE_DELAY_MS, retryMaxMs = RETRY_MAX_DELAY_MS, logger = console } = {}) {
+export function createExecutionEngine(/** @type {ExecutionEngineDeps} */ { pool, trading, resolveToken, runtimeEnabled = false, isTradingPaused = async () => false, now = () => Date.now(), breakEvenIntervalMs = 5_000, takeProfitSweepIntervalMs = 5_000, breakEvenMaxAttempts = BREAK_EVEN_MAX_ATTEMPTS, quoteMaxAgeMs = MAX_QUOTE_AGE_MS, expirySweepIntervalMs = 60_000, maxOrderAttempts = MAX_ORDER_ATTEMPTS, retryBaseMs = RETRY_BASE_DELAY_MS, retryMaxMs = RETRY_MAX_DELAY_MS, logger = console, processManagementCommands = async () => ({ claimed: false }) } = {}) {
   if (!pool?.query || !trading?.getAccountState || !trading?.createMarketOrder || typeof resolveToken !== 'function') {
     throw new TypeError('Execution engine dependencies are incomplete.');
   }
@@ -1925,7 +1926,7 @@ export function createExecutionEngine(/** @type {ExecutionEngineDeps} */ { pool,
     return summary;
   }
 
-  return { processJob, captureDailyBaseline, captureUtcDayBaselines, sweepBreakEven, sweepTakeProfitLevels, sweepExpiredOrders, runtimeEnabled: Boolean(runtimeEnabled) };
+  return { processManagementCommands, processJob, captureDailyBaseline, captureUtcDayBaselines, sweepBreakEven, sweepTakeProfitLevels, sweepExpiredOrders, runtimeEnabled: Boolean(runtimeEnabled) };
 }
 
 export function stableClientId(seed, symbol = null) {

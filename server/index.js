@@ -32,6 +32,7 @@ import { createTelegramReconnectPolicy } from './services/telegram-reconnect.js'
 import { createTelegramPauseControl, isValidPauseReason, PAUSE_REASON_ADMIN, PAUSE_REASONS, selectCaptureCandidates } from './services/telegram-pause.js';
 import { createMetaApiTradingAdapter } from './services/metaapi-trading.js';
 import { createExecutionEngine, PLATFORM_PAUSE_MESSAGE } from './services/execution-engine.js';
+import { createTradeManagementService } from './services/trade-management.js';
 import { createExecutionWorker } from './services/execution-worker.js';
 import { createSupabaseAuthBridge } from './services/supabase-auth.js';
 import { createAdminAccess, normalizePromoCodeInput, normalizePromoCodeUpdate, normalizeUserUpdate, assertAllowedSelfUpdate, normalizeSubscriptionAdjustment, assertAllowedImpersonation, adminActionError, buildUserAdminUpdate, buildSubscriptionGrantStatements, buildSubscriptionExtendStatement, buildSubscriptionReleaseStatements, buildSubscriptionMirrorStatement, buildSignalOwnershipDelete, buildAdminSignalDelete, buildSignalsPurgeForUser, buildSignalsPurgeOlderThan, buildSignalsPurgeCount } from './services/admin.js';
@@ -327,6 +328,7 @@ const executionEngine = createExecutionEngine({
   pool,
   trading: tradingAdapter,
   resolveToken: resolveExecutionToken,
+  processManagementCommands: () => tradeManagement.processOne(),
   runtimeEnabled: autoTradingRuntimeEnabled,
   // Re-read per job, never cached: the point of the switch is that it bites immediately.
   isTradingPaused: () => platformControls.isPaused(),
@@ -410,11 +412,17 @@ const { withLiveBlockers } = createSignalOutcomeReader({
 /* Internal capture shape, shared by inserts, redeliveries and edits. Keep the original message here for
    execution and edit decisions; toSignalPreview explicitly selects and bounds the public socket/POST copy.
    Read-only list routes truncate in SQL instead, before the database transfers the message to this process. */
-const SIGNAL_CAPTURE_ROW_COLUMNS = `id,channel_id AS "channelId",channel_title AS "channelTitle",telegram_message_id AS "telegramMessageId",source,message,symbol,side,
+const SIGNAL_CAPTURE_ROW_COLUMNS = `id,channel_id AS "channelId",channel_title AS "channelTitle",telegram_message_id AS "telegramMessageId",source,message,reply_to_message_id AS "replyToMessageId",is_edited AS "isEdited",symbol,side,
   entry_price AS "entryPrice",stop_loss AS "stopLoss",take_profit AS "takeProfit",execution_ready AS "executionReady",parse_error AS "parseError",execution_note AS "executionNote",status,created_at AS "createdAt",
   direction_inferred AS "directionInferred",take_profit_levels AS "takeProfitLevels",parsed_by AS "parsedBy",parse_confidence AS "parseConfidence",llm_used AS "llmUsed",stop_loss_pips AS "stopLossPips",take_profit_pips AS "takeProfitPips",needs_review AS "needsReview",order_type AS "orderType",order_type_stated AS "orderTypeStated",is_scalping AS "isScalping",entry_range AS "entryRange",sent_at AS "sentAt",edited_at AS "editedAt"`;
 
+const signalCapturePool = pool;
 async function saveSignal(userId, message, channel = {}) {
+  if (channel.source !== 'manual' && channel.telegramMessageId != null && !channel.captureLocked) {
+    return tradeManagement.capture(userId, message, channel,
+      (db) => saveSignal(userId, message, { ...channel, captureLocked: true, captureDb: db }));
+  }
+  const pool = channel.captureDb || signalCapturePool;
   const source = channel.source === 'manual' ? 'manual' : 'telegram';
   /* Which end of the AI reader's queue this message stands in. A message pushed by Telegram is live; a
      message catch-up is replaying is already late, and must not be served first. */
@@ -448,7 +456,7 @@ async function saveSignal(userId, message, channel = {}) {
    */
   const prelude = Promise.all([
     pool.query(guardSql, [userId]),
-    parseSignalTwoLayer(savedText, { source, config: parserConfig, logger: serviceLogger, gate: llmGate, priority: llmPriority, captureBudgetMs: CAPTURE_PARSE_BUDGET_MS }),
+    parseSignalTwoLayer(channel.correctionReading || savedText, { source, config: parserConfig, logger: serviceLogger, gate: llmGate, priority: llmPriority, captureBudgetMs: CAPTURE_PARSE_BUDGET_MS }),
   ]).then((value) => ({ value }), (error) => ({ error }));
   /* Both layers, in order, and the review decision with them. The model is asked here and nowhere else, and
      only when Layer 1 could not finish the message - a signal the regex reading completed is never held up by a
@@ -505,7 +513,7 @@ async function saveSignal(userId, message, channel = {}) {
          signal with a headline is the case this branch exists for, and "the text moved, the trade did not" is the
          whole answer to the question a trader asks next. */
       log('info', 'Telegram edit refreshed the message only', { userId, messageId: telegramMessageId, signalId: row?.id ?? null, reason: editPlan.reason, lost: editPlan.lost?.length ? editPlan.lost.join('|') : null });
-      io.to(`user:${userId}`).emit('signal:received', toSignalPreview(row));
+      if (!channel.captureLocked) io.to(`user:${userId}`).emit('signal:received', toSignalPreview(row));
       return row;
     }
     /* The row is being rewritten from a reading that is not this message alone, so from here down every judgement
@@ -667,9 +675,9 @@ async function saveSignal(userId, message, channel = {}) {
     /* The order is not waited for - it is *started*. Waking the worker here is what turns "queued" into "on the
        way to the broker" in the same event-loop turn instead of on the next poll, and it is fire-and-forget by
        design: an order that takes a second must not hold up the row the trader is waiting to see. */
-    executionWorker.notify();
+    if (!channel.captureLocked) executionWorker.notify();
   }
-  io.to(`user:${userId}`).emit('signal:received', toSignalPreview(signal));
+  if (!channel.captureLocked) io.to(`user:${userId}`).emit('signal:received', toSignalPreview(signal));
   return signal;
 }
 
@@ -700,6 +708,20 @@ async function saveSignal(userId, message, channel = {}) {
    handlers throw while the library is on the call stack, which is the failure mode a stack-substring filter
    would have eaten - goes to the log untouched. */
 const telegramKeepAlive = createTelegramKeepAliveGuard({ log: (level, message, meta) => log(level, message, meta) });
+
+const tradeManagement = createTradeManagementService({
+  pool, trading: tradingAdapter, resolveToken: resolveExecutionToken,
+  runtimeEnabled: autoTradingRuntimeEnabled, isTradingPaused: () => platformControls.isPaused(),
+  selectColumns: SIGNAL_CAPTURE_ROW_COLUMNS,
+  onChange: (userId, row) => io.to(`user:${userId}`).emit('signal:received', toSignalPreview(row)),
+  notify: () => executionWorker.notify(), logger: serviceLogger,
+  saveCorrection: (db, original, reading) => saveSignal(original.user_id, original.message, {
+    source: 'telegram', channelId: original.channel_id, title: original.channel_title,
+    telegramMessageId: original.telegram_message_id, sentAt: original.sent_at,
+    edited: true, editedAt: original.edited_at ? Date.parse(original.edited_at) / 1000 : null,
+    correctionReading: reading, replayed: true, captureLocked: true, captureDb: db,
+  }),
+});
 
 const telegramCapture = createTelegramListener({
   clients: telegramClients,
@@ -1707,7 +1729,7 @@ app.delete('/api/channels/:id', authenticate, asyncRoute(async (req, res) => {
 
 app.get('/api/signals', authenticate, asyncRoute(async (req, res) => {
   const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
-  const { rows } = await pool.query(`SELECT id,channel_title AS "channelTitle",source,${SIGNAL_MESSAGE_PREVIEW_SQL},edited_at AS "editedAt",symbol,side,entry_price AS "entryPrice",stop_loss AS "stopLoss",take_profit AS "takeProfit",direction_inferred AS "directionInferred",execution_ready AS "executionReady",parse_error AS "parseError",execution_note AS "executionNote",take_profit_levels AS "takeProfitLevels",parsed_by AS "parsedBy",parse_confidence AS "parseConfidence",llm_used AS "llmUsed",stop_loss_pips AS "stopLossPips",take_profit_pips AS "takeProfitPips",needs_review AS "needsReview",order_type AS "orderType",order_type_stated AS "orderTypeStated",is_scalping AS "isScalping",entry_range AS "entryRange",status,created_at AS "createdAt" FROM signals WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2`, [req.userId, limit]);
+  const { rows } = await pool.query(`SELECT id,channel_title AS "channelTitle",source,${SIGNAL_MESSAGE_PREVIEW_SQL},edited_at AS "editedAt",reply_to_message_id AS "replyToMessageId",is_edited AS "isEdited",symbol,side,entry_price AS "entryPrice",stop_loss AS "stopLoss",take_profit AS "takeProfit",direction_inferred AS "directionInferred",execution_ready AS "executionReady",parse_error AS "parseError",execution_note AS "executionNote",take_profit_levels AS "takeProfitLevels",parsed_by AS "parsedBy",parse_confidence AS "parseConfidence",llm_used AS "llmUsed",stop_loss_pips AS "stopLossPips",take_profit_pips AS "takeProfitPips",needs_review AS "needsReview",order_type AS "orderType",order_type_stated AS "orderTypeStated",is_scalping AS "isScalping",entry_range AS "entryRange",status,created_at AS "createdAt" FROM signals WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2`, [req.userId, limit]);
   // A row carries the sentence its workspace is in *now*, so the list can never contradict the banner above
   // it. See `withLiveBlockers`: when the live picture cannot be read, the stored sentences are shown as they
   // were written, because an unavailable setting is not a reason to invent one.

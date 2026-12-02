@@ -11,6 +11,9 @@ export * from './user-note.js';
  * somebody about a trade that never happened.
  */
 const OUTCOMES = {
+  management_pending: { label: 'Management pending', tone: 'busy' },
+  management_executed: { label: 'Management applied', tone: 'good' },
+  management_failed: { label: 'Needs Review', tone: 'warn' },
   received: { label: 'Saved for review', tone: 'muted' },
   unparsed: { label: 'No clear signal', tone: 'muted' },
   queued: { label: 'Sent for execution', tone: 'busy' },

@@ -268,3 +268,13 @@ test('a cancellation answers with the outcome, because "already gone" is not an 
   await assert.rejects(() => third.cancelOrder({ token: TOKEN, accountId: 'account-1' }), /broker order id is required/);
   await third.close();
 });
+
+test('reply-management full close uses the exact position and a stable client id', async () => {
+  const { FakeMetaApi, calls, connection } = mockMetaApi();
+  connection.closePosition = async (...args) => { calls.push(['fullClose', ...args]); return { numericCode: 10009 }; };
+  const adapter = createMetaApiTradingAdapter({ MetaApiClass: FakeMetaApi });
+  await adapter.closePosition({ token: 'ASCII_TEST_TOKEN_0123456789', accountId: 'account-1', positionId: 'position-1', clientId: 'SD1234567890abcdef' });
+  assert.deepEqual(calls.find(([name]) => name === 'fullClose').slice(1), ['position-1', { comment: 'SD', clientId: 'SD1234567890abcdef' }]);
+  await assert.rejects(adapter.closePosition({ token: 'ASCII_TEST_TOKEN_0123456789', accountId: 'account-1', positionId: '' }), /position id/);
+  await adapter.close();
+});

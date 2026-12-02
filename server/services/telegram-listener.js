@@ -1284,6 +1284,9 @@ export function createTelegramListener(/** @type {Partial<TelegramListenerDeps>}
       // reads as prose is still a captured message, and it is shown as such instead of vanishing.
       await saveSignal(userId, text, {
         source: 'telegram', channelId: rows[0].channelId, title: rows[0].title, telegramMessageId: message?.id ?? null, sentAt, delayMs: stats.lastDelayMs, replayed,
+        ...((message?.replyToMsgId ?? message?.replyTo?.replyToMsgId) != null
+          ? { replyToMessageId: String(message.replyToMsgId ?? message.replyTo.replyToMsgId) } : {}),
+        ...(message?.editDate != null ? { isEdited: true, editedAt: message.editDate, edited: true } : {}),
         // Added to the payload only when it is true, because the capture payload is asserted property for property
         // by the flow tests and an edit is a different ask with different consequences downstream.
         ...(edited ? { edited: true, editedAt: message?.editDate ?? null } : {}),

@@ -32,6 +32,7 @@ export function createExecutionWorker(/** @type {ExecutionWorkerDeps} */ { pool,
   let timer = null;
   let active = null;
   let jobsSinceSweep = 0;
+  let managementActive = null;
   /* Set by `notify()` when a pass is already in flight: the pass that is running goes into another one as soon
      as it finishes, so a signal arriving mid-sweep is not queued behind the next interval as well. */
   let wakeRequested = false;
@@ -117,6 +118,13 @@ export function createExecutionWorker(/** @type {ExecutionWorkerDeps} */ { pool,
 
   async function runOnce() {
     try {
+      // A slow management broker call must not block the next scalping entry. One bounded lane,
+      // separate from the entry lane; the durable command lock still coordinates multiple instances.
+      if (!managementActive && typeof engine.processManagementCommands === 'function') {
+        managementActive = Promise.resolve().then(() => engine.processManagementCommands()).catch((error) => {
+          logger.error?.(JSON.stringify({ level: 'error', message: 'Management worker iteration failed', error: safeWorkerError(error) }));
+        }).finally(() => { managementActive = null; });
+      }
       await expireOldJobs();
       await markStaleJobsUnknown();
       await engine.captureUtcDayBaselines?.();
@@ -210,6 +218,7 @@ export function createExecutionWorker(/** @type {ExecutionWorkerDeps} */ { pool,
     if (timer) clearTimeout(timer);
     timer = null;
     if (active) await active.catch(() => {});
+    if (managementActive) await managementActive.catch(() => {});
   }
 
   return { start, stop, runOnce, claimOne, notify };
